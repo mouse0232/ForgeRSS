@@ -82,7 +82,19 @@ def quarter_for(day: date) -> int:
     return (day.month - 1) // 3 + 1
 
 
+def full_index_url(quarter: int, year: int) -> str:
+    """SEC EDGAR full-index URL：整季度一个文件，所有 filing 都在里面。
+
+    对比 daily-index（每天一个文件，SEC 对它反爬更严、403 更多）：
+    - full-index 一次请求拿全季度，按 Date Filed 列过滤最近 N 天即可
+    - 反爬策略更松（同一 IP 拉 full-index 不触发，daily-index 会）
+    - 格式相同（pipe-delimited），parse_master_idx 可直接复用
+    """
+    return f"https://www.sec.gov/Archives/edgar/full-index/{year}/QTR{quarter}/master.idx"
+
+
 def master_idx_url(day: date, gzipped: bool = False) -> str:
+    # 保留用于 backward compat；daily-index 已弃用，用 full_index_url 代替
     suffix = "idx.gz" if gzipped else "idx"
     return (
         "https://www.sec.gov/Archives/edgar/daily-index/"
@@ -91,13 +103,20 @@ def master_idx_url(day: date, gzipped: bool = False) -> str:
 
 
 def parse_date_filed(value: Optional[str]) -> Optional[datetime]:
+    """解析 EDGAR index 里的 Date Filed。
+
+    daily-index 用 YYYYMMDD，full-index 用 YYYY-MM-DD，两种都兼容。
+    """
     if not value:
         return None
-    try:
-        naive = datetime.strptime(str(value).strip(), "%Y%m%d")
-        return NY_TZ.localize(naive).astimezone(pytz.UTC)
-    except (ValueError, TypeError, pytz.exceptions.Error):
-        return None
+    text = str(value).strip()
+    for fmt in ("%Y%m%d", "%Y-%m-%d"):
+        try:
+            naive = datetime.strptime(text, fmt)
+            return NY_TZ.localize(naive).astimezone(pytz.UTC)
+        except (ValueError, TypeError, pytz.exceptions.Error):
+            continue
+    return None
 
 
 def format_filed_date(value: str) -> str:
@@ -291,66 +310,106 @@ class SecEdgarFinancialReportsGenerator(BaseFeedGenerator):
             cap = min(cap, int(run_cap))
         return cap
 
-    def _iter_index_dates(self) -> Iterable[date]:
-        today = current_et_datetime().date()
-        start = today - timedelta(days=1)
-        window = max(self.days, 1)
-        limit = max(self.max_index_days, 1)
-        count = min(window, limit)
-        for offset in range(count):
-            yield start - timedelta(days=offset)
+    def _fetch_full_index(self, quarter: int, year: int) -> Optional[str]:
+        """拉一个季度的 full-index，失败不 raise，返回 None。"""
+        url = full_index_url(quarter, year)
+        try:
+            response = self._request(url)
+        except Exception as exc:
+            self.logger.warning("Full-index request error for %s: %s", url, exc)
+            return None
+
+        if response is None:
+            return None
+        if response.status_code != 200:
+            self.logger.warning(
+                "Full-index HTTP %s for %s", response.status_code, url
+            )
+            return None
+
+        return _decode_body(response.content)
 
     def fetch_articles(self) -> List[Article]:
+        """拉 full-index + 按日期过滤 + 去重 + 应用 form/ticker filter。"""
         articles: List[Article] = []
         seen_urls: Set[str] = set()
         seen_accessions: Set[str] = set()
         cap = self._item_cap()
-        got_index = False
-        consecutive_misses = 0
 
-        for day in self._iter_index_dates():
+        # 1. 确定要拉哪些季度的 full-index
+        today = current_et_datetime().date()
+        cutoff = today - timedelta(days=max(self.days, 1))
+        current_q = quarter_for(today)
+
+        quarters_to_fetch: List[tuple] = [(current_q, today.year)]
+        # lookback 跨季度 → 也拉上季度（Q1 的上季度是上一年的 Q4）
+        if quarter_for(cutoff) != current_q:
+            prev_q = 4 if current_q == 1 else current_q - 1
+            prev_year = today.year if prev_q != 4 else today.year - 1
+            quarters_to_fetch.append((prev_q, prev_year))
+
+        # 2. 拉所有需要的季度
+        all_rows: List[dict] = []
+        for q, y in quarters_to_fetch:
+            text = self._fetch_full_index(q, y)
+            if text is None:
+                self.logger.warning(
+                    "Could not fetch EDGAR full-index QTR%s/%s", q, y
+                )
+                continue
+            rows = parse_master_idx(text)
+            self.logger.info(
+                "EDGAR full-index QTR%s/%s: %d rows", q, y, len(rows)
+            )
+            all_rows.extend(rows)
+
+        if not all_rows:
+            self.logger.error("No EDGAR full-index rows fetched")
+            return articles
+
+        # 3. 按 Date Filed 过滤 lookback window
+        cutoff_str = cutoff.strftime("%Y%m%d")
+        cutoff_dash = cutoff.strftime("%Y-%m-%d")
+
+        def _in_window(date_filed: str) -> bool:
+            # full-index 用 YYYY-MM-DD，daily 用 YYYYMMDD，两种都比一下
+            if not date_filed:
+                return False
+            d = date_filed.strip()
+            # 简单字符串比较：YYYYMMDD 和 YYYY-MM-DD 格式下，字典序都和日期序一致
+            if len(d) == 8 and d.isdigit():
+                return d >= cutoff_str
+            if len(d) == 10 and d[4] == "-" and d[7] == "-":
+                return d >= cutoff_dash
+            # 兜底：尝试 parse
+            dt = parse_date_filed(d)
+            if dt is None:
+                return False
+            return dt.date() >= cutoff
+
+        filtered = [r for r in all_rows if _in_window(r.get("date_filed", ""))]
+        self.logger.info(
+            "%d rows after date filter (cutoff %s)", len(filtered), cutoff.isoformat()
+        )
+
+        # 4. 遍历 + filter + 去重 + cap（不再需要 consecutive_misses，full-index 一次拉全）
+        for row in filtered:
             if len(articles) >= cap:
                 break
-            try:
-                text = self._fetch_master_idx(day)
-            except IndexFetchError:
-                break
-            if text is None:
-                consecutive_misses += 1
-                if consecutive_misses >= self.max_index_days:
-                    self.logger.error(
-                        "No EDGAR daily index found after %s calendar days",
-                        consecutive_misses,
-                    )
-                    break
+            article = self._parse_item(row)
+            if article is None:
                 continue
-
-            got_index = True
-            consecutive_misses = 0
-            rows = parse_master_idx(text)
-            if not rows:
-                self.logger.warning("Could not parse master.idx for %s", day.isoformat())
+            urls = filing_urls(row.get("file_name", ""))
+            accession = (urls or {}).get("accession", "")
+            if accession:
+                if accession in seen_accessions:
+                    continue
+                seen_accessions.add(accession)
+            if article.url in seen_urls:
                 continue
+            seen_urls.add(article.url)
+            articles.append(article)
 
-            for row in rows:
-                article = self._parse_item(row)
-                if article is None:
-                    continue
-                urls = filing_urls(row.get("file_name", ""))
-                accession = (urls or {}).get("accession", "")
-                if accession:
-                    if accession in seen_accessions:
-                        continue
-                    seen_accessions.add(accession)
-                if article.url in seen_urls:
-                    continue
-                seen_urls.add(article.url)
-                articles.append(article)
-                if len(articles) >= cap:
-                    break
-
-        if not got_index:
-            self.logger.error("No EDGAR daily index found in the lookback window")
         return articles
 
     def _resolve_allowed_ciks(self) -> Optional[Set[str]]:
@@ -476,80 +535,6 @@ class SecEdgarFinancialReportsGenerator(BaseFeedGenerator):
 
         if last_error:
             self.logger.error("EDGAR request error for %s: %s", url, last_error)
-        return None
-
-    def _fetch_master_idx(self, day: date) -> Optional[str]:
-        """拉取指定日期的 EDGAR master.idx。
-
-        返回 None 表示该日期没有可用的 idx（非交易日 / 限流 / 服务器抖动），
-        上层会跳过这一天继续往后找。只有彻底网络不通才 raise IndexFetchError。
-
-        SEC 对非交易日（周末 / 法定假期）返回 403（不是 404），所以 403 不应 break lookback。
-        """
-        last_status = None
-        for gzipped in (False, True):
-            url = master_idx_url(day, gzipped=gzipped)
-            response = self._request(url)
-            if response is None:
-                # 网络层彻底挂了（DNS / SSL 握手 / 超时耗尽后仍失败）
-                raise IndexFetchError(f"request failed for {url}")
-
-            last_status = response.status_code
-
-            if response.status_code == 404:
-                # 这天没有 master.idx（可能还没生成 / 非交易日），试 gzipped 版本
-                continue
-
-            if response.status_code == 403:
-                # SEC 对非交易日（周末 / 假期）也返回 403，UA 真被拉黑才是致命
-                # 先试 gzipped，gzipped 也 403 就视为"这天没数据"，跳过去
-                self.logger.warning(
-                    "EDGAR returned 403 for %s (may be non-trading-day). "
-                    "Check SEC_USER_AGENT if this repeats.",
-                    url,
-                )
-                continue
-
-            if response.status_code in (429, 503):
-                # 限流 / EDGAR 维护。_request 内部已做过 4 次重试 + 退避，
-                # 到这里还不行就视为暂时不可用，跳过去
-                self.logger.warning(
-                    "EDGAR rate-limited or unavailable (HTTP %s) for %s",
-                    response.status_code,
-                    url,
-                )
-                continue
-
-            if response.status_code >= 500:
-                self.logger.warning(
-                    "EDGAR server error (HTTP %s) for %s, trying gzipped fallback",
-                    response.status_code,
-                    url,
-                )
-                continue
-
-            if response.status_code != 200:
-                self.logger.warning(
-                    "EDGAR unexpected HTTP %s for %s",
-                    response.status_code,
-                    url,
-                )
-                continue
-
-            body = response.content
-            if gzipped:
-                try:
-                    body = gzip.decompress(body)
-                except OSError:
-                    pass
-            return _decode_body(body)
-
-        # 两个版本都没拿到数据 → 这天跳过
-        self.logger.info(
-            "No usable master.idx for %s (last HTTP %s), skipping",
-            day.isoformat(),
-            last_status,
-        )
         return None
 
     def _match_filters(self, row: dict) -> bool:
