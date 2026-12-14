@@ -406,22 +406,23 @@ class SecEdgarFinancialReportsGenerator(BaseFeedGenerator):
         timeout: int = 60,
         stream: bool = False,
     ) -> Optional["requests.Response"]:
-        """发请求。优先 curl_cffi（Chrome TLS 指纹），没有再 fallback 普通 requests。
+        """发请求。curl_cffi 负责 Chrome TLS 指纹（不裸奔），headers 全自定义。
 
-        SEC 反爬：普通 requests 的 TLS 指纹裸奔，很容易被识别；curl_cffi 的 Chrome 指纹
-        和真人访问几乎一样，同时 UA 必须是 "<App> <email>" 格式。
+        关键：不能用 impersonate 的默认 headers —— 我们只覆盖 UA 但保留浏览器
+        sec-ch-ua/Sec-Fetch-* 会导致 headers 不一致，SEC WAF 可能更敏感。
+        所以要么 default_headers=False 完全自己组，要么直接不用 impersonate。
+        这里选 default_headers=False + 声明式 headers。
         """
         backoff = 1.0
         last_error: Optional[Exception] = None
 
-        # 组装 headers —— curl_cffi 的 impersonate 会自动加一套 Chrome headers，
-        # 但我们只覆盖 UA（SEC 强制要求），其他让 impersonate 来
         user_agent = self._headers()["User-Agent"]
+        # 纯声明式 headers —— 告诉 SEC 这是自动化爬虫，UA 里含联系邮箱
         sec_headers = {
             "User-Agent": user_agent,
+            "Accept": "*/*",
             "Accept-Encoding": "gzip, deflate",
-            # SEC 官方建议：
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Connection": "keep-alive",
         }
 
         for attempt in range(4):
@@ -430,16 +431,17 @@ class SecEdgarFinancialReportsGenerator(BaseFeedGenerator):
                 self._last_request_at = time.monotonic()
 
                 if _HAS_CURL_CFFI:
-                    # curl_cffi: Chrome TLS 指纹 + 我们的 UA（覆盖掉 impersonate 默认的 Chrome UA）
+                    # curl_cffi: 只借用 Chrome TLS 指纹 + BoringSSL（比 python ssl 强），
+                    # default_headers=False 让我们完全控制 headers
                     response = _cffi_requests.get(
                         url,
                         impersonate="chrome131",
+                        default_headers=False,
                         headers=sec_headers,
                         timeout=timeout,
                         stream=stream,
                     )
                 else:
-                    # Fallback: 普通 requests（TLS 指纹裸奔，尽量撑到 curl_cffi 装好）
                     response = requests.get(
                         url,
                         headers=sec_headers,
@@ -447,8 +449,6 @@ class SecEdgarFinancialReportsGenerator(BaseFeedGenerator):
                         stream=stream,
                     )
             except Exception as exc:
-                # curl_cffi 抛 curl_cffi.requests.errors.RequestsError
-                # requests 抛 requests.RequestException
                 last_error = exc
                 if attempt == 3:
                     self.logger.error(
