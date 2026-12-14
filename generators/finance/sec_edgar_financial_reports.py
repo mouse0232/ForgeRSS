@@ -12,6 +12,15 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set
 
 import pytz
+
+# 优先 curl_cffi（Chrome TLS 指纹，SEC 反爬不裸奔），没有再 fallback 普通 requests
+try:
+    from curl_cffi import requests as _cffi_requests
+    _HAS_CURL_CFFI = True
+except ImportError:
+    _cffi_requests = None
+    _HAS_CURL_CFFI = False
+
 import requests
 
 from generators.base import Article, BaseFeedGenerator
@@ -20,11 +29,14 @@ NY_TZ = pytz.timezone("America/New_York")
 ARCHIVES_BASE = "https://www.sec.gov/Archives/"
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 # SEC EDGAR 要求 UA 格式："<应用名> <联系邮箱>"
-# SEC 会拉黑被识别为爬虫的 UA（含已知 app 名、noreply 邮箱、github.io 邮箱等）。
-# 必须用真实的、非 noreply、非 github.io 的联系邮箱。
-DEFAULT_USER_AGENT = "ForgeRSS admin@forgerss.dev"
+# SEC 反爬红线：noreply 邮箱 ❌ / github.io 域名 ❌ / 被标记的自定义域名 ❌
+# 必须用真实存在的、你能接收邮件的、非 noreply 的邮箱域名。
+# 默认值会被 GitHub Variables 的 SEC_USER_AGENT 覆盖（在 workflow env 里注入）。
+DEFAULT_USER_AGENT = "ForgeRSS forge.rss@gmail.com"
+# 如果默认被拉黑，尝试池里下一个；所有都挂就让 GitHub Variables 接管
 FALLBACK_USER_AGENTS = [
-    "ForgeRSS ops@forgerss.dev",
+    "ForgeRSS forge.rss@gmail.com",
+    "ForgeRSS-Bot forge.rss@gmail.com",
 ]
 HEADER_NAMES = ("cik", "company name", "form type", "date filed")
 
@@ -393,23 +405,58 @@ class SecEdgarFinancialReportsGenerator(BaseFeedGenerator):
         url: str,
         timeout: int = 60,
         stream: bool = False,
-    ) -> Optional[requests.Response]:
+    ) -> Optional["requests.Response"]:
+        """发请求。优先 curl_cffi（Chrome TLS 指纹），没有再 fallback 普通 requests。
+
+        SEC 反爬：普通 requests 的 TLS 指纹裸奔，很容易被识别；curl_cffi 的 Chrome 指纹
+        和真人访问几乎一样，同时 UA 必须是 "<App> <email>" 格式。
+        """
         backoff = 1.0
         last_error: Optional[Exception] = None
+
+        # 组装 headers —— curl_cffi 的 impersonate 会自动加一套 Chrome headers，
+        # 但我们只覆盖 UA（SEC 强制要求），其他让 impersonate 来
+        user_agent = self._headers()["User-Agent"]
+        sec_headers = {
+            "User-Agent": user_agent,
+            "Accept-Encoding": "gzip, deflate",
+            # SEC 官方建议：
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+
         for attempt in range(4):
             self._throttle()
             try:
                 self._last_request_at = time.monotonic()
-                response = requests.get(
-                    url,
-                    headers=self._headers(),
-                    timeout=timeout,
-                    stream=stream,
-                )
-            except requests.RequestException as exc:
+
+                if _HAS_CURL_CFFI:
+                    # curl_cffi: Chrome TLS 指纹 + 我们的 UA（覆盖掉 impersonate 默认的 Chrome UA）
+                    response = _cffi_requests.get(
+                        url,
+                        impersonate="chrome131",
+                        headers=sec_headers,
+                        timeout=timeout,
+                        stream=stream,
+                    )
+                else:
+                    # Fallback: 普通 requests（TLS 指纹裸奔，尽量撑到 curl_cffi 装好）
+                    response = requests.get(
+                        url,
+                        headers=sec_headers,
+                        timeout=timeout,
+                        stream=stream,
+                    )
+            except Exception as exc:
+                # curl_cffi 抛 curl_cffi.requests.errors.RequestsError
+                # requests 抛 requests.RequestException
                 last_error = exc
                 if attempt == 3:
-                    self.logger.error("EDGAR request error for %s: %s", url, exc)
+                    self.logger.error(
+                        "EDGAR request error for %s: %s (curl_cffi=%s)",
+                        url,
+                        exc,
+                        _HAS_CURL_CFFI,
+                    )
                     return None
                 time.sleep(min(backoff, 600))
                 backoff *= 2

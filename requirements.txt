@@ -1,6 +1,6 @@
 # Core HTTP clients
 requests>=2.31.0
-curl_cffi>=0.7.0
+curl_cffi>=0.17.0
 
 # HTML parsing
 beautifulsoup4>=4.12.0
