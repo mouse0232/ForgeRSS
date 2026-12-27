@@ -55,7 +55,7 @@ env:
   SEC_MAX_ITEMS: '30'
   SEC_DOWNLOAD: 'false'
   SEC_FEED_NAME: ${{ github.event.inputs.feed_name || vars.SEC_FEED_NAME || 'sec_edgar_financial_reports' }}
-  SEC_USER_AGENT: ${{ vars.SEC_USER_AGENT || 'ForgeRSS forge.rss@gmail.com' }}
+  SEC_USER_AGENT: ${{ vars.SEC_USER_AGENT || 'ForgeRSS admin@forgerss.dev' }}
 
 concurrency:
   # 4 个 feed workflow 共用同一 group → 同一时间只有一个跑，避免 push 互相打架
