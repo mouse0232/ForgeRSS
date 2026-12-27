@@ -31,7 +31,8 @@ env:
   CNINFO_MAX_ITEMS: '30'
 
 concurrency:
-  group: generate-cninfo-annual-reports
+  # 4 个 feed workflow 共用同一 group → 同一时间只有一个跑，避免 push 互相打架
+  group: feed-pipeline
   cancel-in-progress: false
 
 jobs:
